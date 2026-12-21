@@ -85,6 +85,6 @@ You can now delete `~/.config/app-hotkeys` and `~/Library/Logs/local.app-hotkeys
 
 The [Objective-C source](app-hotkeys.m) uses Carbon's `RegisterEventHotKey` for shortcuts and AppKit for app activation and hiding. It has no network or analytics code. Diagnostic messages go to the local log.
 
-A background queue reads `persistent-apps` from `~/Library/Preferences/com.apple.dock.plist` at startup. A file watcher refreshes the in-memory mapping when the preferences change. It reopens the file after replacement and retries once a second if the file is unavailable. Future macOS versions could change the Dock preferences format.
+A background queue reads `persistent-apps` from `~/Library/Preferences/com.apple.dock.plist` at startup. A file watcher refreshes the in-memory mapping when the preferences change. Every three seconds, Plym also checks the file’s identity, size, and modification time so it can recover from a missed notification. This check skips unchanged files. If the file is missing or unreadable, Plym keeps the last valid mapping and retries once a second. Future macOS versions could change the Dock preferences format.
 
 To build without enabling the agent, run `./build.sh` from the checkout. Run `./app-hotkeys --list` to inspect the Dock mapping without registering shortcuts.

@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // Slots are zero-based. The tenth pinned app uses the 0 key.
@@ -65,35 +66,55 @@ static void applyDock(NSArray<NSDictionary *> *apps) {
     fprintf(stderr, "Registered %u of %lu Dock shortcuts\n", registered, slots.count);
 }
 
-// Watch the file itself. macOS can replace the plist atomically, so reopen
-// the current path on each change. Only retry on a timer if the file is missing.
-static void watchDock(NSURL *file, dispatch_queue_t queue) {
+// Only the serial Dock queue accesses this state. The last valid mapping
+// stays active while a replacement plist is missing or incomplete.
+static struct stat loadedVersion;
+static BOOL hasVersion;
+
+static void reloadDock(NSURL *file, dispatch_queue_t queue) {
     static dispatch_source_t source;
+    hasVersion = NO;
     if (source) {
         dispatch_source_cancel(source);
         source = nil;
     }
     int fd = open(file.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
-    if (fd < 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), queue, ^{
-            watchDock(file, queue);
-        });
-        return;
-    }
+    if (fd < 0) return;
     source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd,
-        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE,
-        queue);
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_LINK |
+        DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE, queue);
     if (!source) {
         close(fd);
         fprintf(stderr, "Cannot monitor Dock preferences\n");
         exit(1);
     }
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
-    dispatch_source_set_event_handler(source, ^{ watchDock(file, queue); });
+    dispatch_source_set_event_handler(source, ^{ reloadDock(file, queue); });
     dispatch_resume(source);
 
+    // Record the watched descriptor, not a path that may already point elsewhere.
+    if (fstat(fd, &loadedVersion) != 0) return;
     NSArray *apps = readDock(file);
-    if (apps) dispatch_async(dispatch_get_main_queue(), ^{ applyDock(apps); });
+    if (!apps) return;
+    hasVersion = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ applyDock(apps); });
+}
+
+// A vnode watch can stay attached to an obsolete file after atomic replacement.
+// One independent metadata check recovers even if no event reaches the watcher.
+static void watchDock(NSURL *file, dispatch_queue_t queue) {
+    struct stat current;
+    if (!hasVersion || stat(file.fileSystemRepresentation, &current) != 0 ||
+        current.st_dev != loadedVersion.st_dev || current.st_ino != loadedVersion.st_ino ||
+        current.st_size != loadedVersion.st_size ||
+        current.st_mtimespec.tv_sec != loadedVersion.st_mtimespec.tv_sec ||
+        current.st_mtimespec.tv_nsec != loadedVersion.st_mtimespec.tv_nsec) {
+        reloadDock(file, queue);
+    }
+    int64_t delay = (hasVersion ? 3 : 1) * NSEC_PER_SEC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), queue, ^{
+        watchDock(file, queue);
+    });
 }
 
 // AppKit can update visibility asynchronously. Never retry an obsolete request.
